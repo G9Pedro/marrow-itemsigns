@@ -18,7 +18,7 @@ In the Marrow launcher, or `marrow add itemsigns`.
 
 Its in-game test, [`tests/e2e/itemsigns.json`](./tests/e2e/itemsigns.json), passes in the real Minecraft 26.4.1.
 
-Tested with `SimHost` tests and a fuzz run against Marrow SDK `v0.3.18`. Where the item sits on each sign is worked out from Minecraft's numbers and has not been looked at in the game.
+Tested with `SimHost` tests and a fuzz run against Marrow SDK `v0.3.18`. Where the item sits on each sign is worked out from Minecraft's numbers and checked in the game.
 
 ## What it does
 
