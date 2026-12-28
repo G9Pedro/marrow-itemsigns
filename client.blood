@@ -1,0 +1,260 @@
+namespace itemsigns
+
+// Client side: draws the items on the signs, where upstream's sign renderer puts them.
+
+/// Signs further away than this many blocks are not drawn, the reach of a block entity renderer.
+pub const VIEW: f64 = 64.0f64
+const BATCH: u64 = 64u64
+
+/// One side as a client knows it.
+@derive(Copy)
+pub struct Face {
+    /// Id hash of the item, `0` for none.
+    pub item: u64
+    /// Component handle.
+    pub meta: u32
+    /// The item has a block model with some depth.
+    pub deep: bool
+}
+
+/// One sign with items, as a client knows it.
+@derive(Copy)
+pub struct Shown {
+    /// Place.
+    pub pos: Pos
+    /// Front, then back.
+    pub faces: [Face; 2]
+    /// Block state the instances were made for.
+    pub state: u32
+    /// There is a sign in that state.
+    pub present: bool
+    /// Ready to draw.
+    pub ready: [marrow.WorldItemInstance; 2]
+}
+
+/// State of the client side.
+pub struct Client {
+    /// One entry per sign with items.
+    pub signs: Vec<Shown>
+}
+
+priv fn client_new() -> std.Box<Client> {
+    std.Box.new(Client { signs: Vec.new<Shown>() })
+}
+
+priv fn claim_client() -> Option<marrow.StateLease<std.Box<Client>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<Client>>() { client_new() }
+}
+
+/// Drops the client state.
+pub fn reset_client() needs { marrow.Core } {
+    marrow.state_drop_client<std.Box<Client>>()
+}
+
+priv fn no_face() -> Face {
+    Face { item: 0u64, meta: 0u32, deep: false }
+}
+
+/// An empty draw instance.
+pub fn blank() -> marrow.WorldItemInstance {
+    marrow.WorldItemInstance {
+        item_hash: 0u64
+        meta_id: 0u32
+        display_ctx: marrow.ITEM_DISPLAY_ON_SHELF
+        space: marrow.WORLD_ITEM_SPACE_WORLD
+        block_light: 0u8
+        sky_light: 0u8
+        pos: [0.0f64, 0.0f64, 0.0f64]
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT | marrow.WORLD_ITEM_FLAG_ENTITY_PHASE
+        pad: 0u16
+    }
+}
+
+priv fn deep_model(item: u64) -> bool needs { marrow.WorldRead } {
+    let .Some(state) = marrow.WorldRead.item_to_block(item) else { return false }
+    let facts: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let states: [u32; 1] = [state]
+    if marrow.WorldRead.block_facts(states, mut facts) == 0u32 {
+        return false
+    }
+    let boxes: [f32; 96] = [0.0f32; 96]
+    let n: u32 = marrow.WorldRead.block_boxes(facts[0u64].first_box, mut boxes)
+    let used: u32 = if n < facts[0u64].box_count { n } else { facts[0u64].box_count }
+    let volume: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < used.to_u64() && i < 16u64 {
+        let k: u64 = i * 6u64
+        volume += (boxes[k + 3u64] - boxes[k]) * (boxes[k + 4u64] - boxes[k + 1u64]) * (boxes[k + 5u64] - boxes[k + 2u64])
+        i += 1u64
+    }
+    volume > 0.25f32
+}
+
+/// Where and how one side of a sign carries its item, from the sign's state name.
+///
+/// The numbers are those of Minecraft's sign renderers: the place of the text on the sign, with
+/// upstream's size of 32 text pixels, or 24 for a block, moved out until it stands on the board.
+pub fn instance(name: str, pos: Pos, front: bool, face: Face) -> marrow.WorldItemInstance {
+    let hanging: bool = name.contains("_hanging_sign")
+    let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+    let base: str = name[0u64..end]
+    let wall: bool = is_wall_sign(name)
+    let yaw: f64 = sign_yaw(name)
+    let rad: f64 = yaw * 0.017453292519943295f64
+    let sin: f64 = std.f64.sin(rad)
+    let cos: f64 = std.f64.cos(rad)
+    let text_scale: f64 = if hanging { 0.0140625f64 } else { 0.010416666666666666f64 }
+    let pixels: f64 = if face.deep { 24.0f64 } else { 32.0f64 }
+    let size: f64 = text_scale * pixels
+    // A block model is one block deep; anything flat is left in the board's plane.
+    let shift: f64 = if face.deep { (pixels - 1.0f64) / 2.0f64 } else { 0.0f64 }
+    let up: f64 = if hanging { -0.32f64 } else { 0.333333343f64 }
+    let out: f64 = if hanging { 0.073f64 } else { 0.046666667f64 }
+    let side: f64 = if front { 1.0f64 } else { -1.0f64 }
+    // In the frame of the front face: depth grows towards the reader.
+    let depth: f64 = side * (out + shift * text_scale) - (if wall && !hanging { 0.4375f64 } else { 0.0f64 })
+    let centre_y: f64 = if hanging { 0.9375f64 } else { 0.5f64 }
+    let low: f64 = if hanging || (wall && base.ends_with("_wall_sign")) { -0.3125f64 } else { 0.0f64 }
+    let turn: f64 = 0.0f64 - (yaw + (if front { 0.0f64 } else { 180.0f64 }))
+    let half: f64 = turn * 0.008726646259971648f64
+    let it: marrow.WorldItemInstance = blank()
+    it.item_hash = face.item
+    it.meta_id = face.meta
+    it.pos = [
+        pos.x.to_f64() + 0.5f64 - sin * depth,
+        pos.y.to_f64() + centre_y + low + up,
+        pos.z.to_f64() + 0.5f64 + cos * depth,
+    ]
+    it.quat = [0.0f32, std.f64.sin(half).to_f32(), 0.0f32, std.f64.cos(half).to_f32()]
+    it.scale = [size.to_f32(), size.to_f32(), size.to_f32()]
+    it
+}
+
+priv fn face_of(mut b: prim.ByteReader) -> Option<Face> needs { marrow.WorldRead, marrow.Ui } {
+    let held: Held = read_held(mut b)?
+    if held.item == 0u64 {
+        return .Some(no_face())
+    }
+    let meta: u32 = if held.comp.len() > 0u64 { marrow.Ui.component_intern_client(held.comp.view_of()) } else { 0u32 }
+    .Some(Face { item: held.item, meta: if meta == 0xFFFF_FFFFu32 { 0u32 } else { meta }, deep: deep_model(held.item) })
+}
+
+/// Takes one message of the server: forget all, or what hangs at one place now.
+pub fn receive(mut c: Client, bytes: [u8]) needs { marrow.WorldRead, marrow.Ui } {
+    let b: prim.ByteReader = prim.ByteReader.new(bytes)
+    let .Some(kind) = b.read_u8() else { return }
+    if kind == 0u8 {
+        c.signs.clear()
+        return
+    }
+    let .Some(pos) = read_place(mut b) else { return }
+    let .Some(front) = face_of(mut b) else { return }
+    let .Some(back) = face_of(mut b) else { return }
+    let next: Shown = Shown { pos: pos, faces: [front, back], state: marrow.BLOCK_UNLOADED, present: false, ready: [blank(); 2] }
+    let none: bool = front.item == 0u64 && back.item == 0u64
+    let i: u64 = 0u64
+    while i < c.signs.len() {
+        if c.signs[i].pos == pos {
+            if none {
+                c.signs[i] = c.signs[c.signs.len() - 1u64]
+                let _ = c.signs.pop() catch { std.NotFound { .. } => next }
+            } else {
+                c.signs[i] = next
+            }
+            return
+        }
+        i += 1u64
+    }
+    if !none {
+        c.signs.push(next)
+    }
+}
+
+/// Takes the waiting messages of the server.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Ui } {
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let buf: [u8; 16448] = [0u8; 16448]
+    let n: u32 = 0u32
+    while n < 4096u32 {
+        let .Some((_sender, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len <= 16448u32 {
+            receive(mut v[0u64], buf[0u64..len.to_u64()])
+        }
+        n += 1u32
+    }
+}
+
+/// Makes the instances of a sign again when its block changed.
+priv fn look(mut c: Client, i: u64) needs { marrow.WorldRead } {
+    let s: Shown = c.signs[i]
+    let state: u32 = marrow.WorldRead.get_block(s.pos.dim, s.pos.x, s.pos.y, s.pos.z)
+    if state == s.state {
+        return
+    }
+    s.state = state
+    s.present = false
+    let buf: [u8; 160] = [0u8; 160]
+    let n: i64 = if state == marrow.BLOCK_UNLOADED { 0i64 } else { marrow.WorldRead.block_state_name(state, mut buf) }
+    if n > 0i64 && n <= 160i64 {
+        let name: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) catch { std.Malformed { .. } => "" }
+        let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+        s.present = name[0u64..end].ends_with("_sign")
+        if s.present {
+            s.ready = [instance(name, s.pos, true, s.faces[0u64]), instance(name, s.pos, false, s.faces[1u64])]
+        }
+    }
+    c.signs[i] = s
+}
+
+/// Puts the near signs' instances into `batch` from sign `from` on. Returns the next sign and how
+/// many instances were filled.
+pub fn gather(signs: [Shown], from: u64, dim: i32, eye: marrow.Vec3d, mut batch: [marrow.WorldItemInstance; 64]) -> (u64, u64) {
+    let used: u64 = 0u64
+    let i: u64 = from
+    while i < signs.len() && used + 2u64 <= BATCH {
+        let dx: f64 = signs[i].pos.x.to_f64() - eye.x
+        let dy: f64 = signs[i].pos.y.to_f64() - eye.y
+        let dz: f64 = signs[i].pos.z.to_f64() - eye.z
+        if signs[i].present && signs[i].pos.dim == dim && dx * dx + dy * dy + dz * dz <= VIEW * VIEW {
+            for f in 0u64..2u64 {
+                if signs[i].faces[f].item != 0u64 {
+                    batch[used] = signs[i].ready[f]
+                    used += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    (i, used)
+}
+
+/// Draws the items of the signs near the player.
+pub fn on_frame_begin() needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let count: u64 = v[0u64].signs.len()
+    if count == 0u64 {
+        return
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let eye: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    for i in 0u64..count {
+        if v[0u64].signs[i].pos.dim == dim {
+            look(mut v[0u64], i)
+        }
+    }
+    let batch: [marrow.WorldItemInstance; 64] = [blank(); 64]
+    let from: u64 = 0u64
+    while from < count {
+        let (next, used) = gather(v[0u64].signs.view_of(), from, dim, eye, mut batch)
+        from = next
+        if used > 0u64 {
+            let _ = marrow.Gpu.world_item_draw(batch[0u64..used])
+        }
+    }
+}

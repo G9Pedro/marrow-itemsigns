@@ -1,0 +1,508 @@
+namespace itemsigns
+
+// SimHost tests: items on signs, every way a sign goes, the save and the drawing.
+
+const X: i32 = 4i32
+const Y: i32 = 64i32
+const Z: i32 = 4i32
+const ME: u32 = 7u32
+const AIR: u32 = 1u32
+const OAK: u32 = 2u32
+const OAK_WET: u32 = 3u32
+const BIRCH: u32 = 4u32
+const STONE: u32 = 5u32
+const HANGING: u32 = 6u32
+const SNEAK: u32 = 1u32
+
+priv fn h(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+priv fn pos() -> Pos {
+    Pos { dim: 0i32, x: X, y: Y, z: Z }
+}
+
+priv fn set_block(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, state: u32) {
+    provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(0i32, X, Y, Z, state)
+    }
+}
+
+priv fn vitals(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mode: u8) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.game_mode = mode
+    marrow.sim_set_player_vitals(s, ME, .Some(v))
+}
+
+priv fn stand(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, z: f64) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.players[0u64].pos = marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: z }
+    })
+}
+
+/// An oak sign facing south with a survival player in front of it.
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    marrow.sim_register_block_state(s, AIR, "minecraft:air", true, 0u32, 0.0f32, [])
+    marrow.sim_register_block_state(s, OAK, "minecraft:oak_sign[rotation=0,waterlogged=false]", true, 0u32, 1.0f32, [])
+    marrow.sim_register_block_state(s, OAK_WET, "minecraft:oak_sign[rotation=0,waterlogged=true]", true, 0u32, 1.0f32, [])
+    marrow.sim_register_block_state(s, BIRCH, "minecraft:birch_sign[rotation=0,waterlogged=false]", true, 0u32, 1.0f32, [])
+    marrow.sim_register_block_state(s, STONE, "minecraft:stone", true, 0u32, 1.0f32, [])
+    marrow.sim_register_block_state(s, HANGING, "minecraft:oak_hanging_sign[attached=false,rotation=0,waterlogged=false]", true, 0u32, 1.0f32, [])
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_chunk_loaded_locked(mut st, 0i32, 0i32, 0i32, true)
+    })
+    let _ = marrow.sim_add_player(s, ME, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    vitals(s, 0u8)
+    marrow.sim_set_player_selected_slot(s, ME.to_u64(), 0u32)
+    marrow.sim_set_sign_waxed(s, 0i32, X, Y, Z, false)
+    set_block(s, OAK)
+    provide { marrow.SimHost(s) } {
+        reset_state()
+        on_world_load()
+    }
+    s
+}
+
+priv fn hold(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, item: str, meta: u32, count: u32) {
+    provide { marrow.SimHost(s) } {
+        let held: marrow.StackHandle = if count == 0u32 {
+            marrow.stack_handle_empty()
+        } else {
+            marrow.StackHandle { key: resource.key_from_bits(h(item)), amount: count.to_i64(), aux_val: meta.to_u64() }
+        }
+        assert marrow.WorldWrite.set_player_slot(ME, slot, held)
+    }
+}
+
+priv fn count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> i64 {
+    provide { marrow.SimHost(s) } {
+        let g: marrow.StackHandle = marrow.WorldRead.player_slot_get(ME, slot)
+        if marrow.stack_handle_is_empty(g) { 0i64 } else { g.amount }
+    }
+}
+
+/// Right click with a hand; true when the mod used it up.
+priv fn click_ex(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, hand: u8, flags: u32, face: u8) -> bool {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 22u16
+    ev.x = X
+    ev.y = Y
+    ev.z = Z
+    ev.player_id = ME
+    ev.hand = hand
+    ev.flags = flags
+    ev.face = face
+    marrow.sim_set_event_context(s, ev)
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } {
+        on_block_interact()
+    }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn tap(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    click_ex(s, 0u8, 0u32, 1u8)
+}
+
+priv fn ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u32) {
+    let i: u32 = 0u32
+    while i < n {
+        provide { marrow.SimHost(s) } {
+            on_server_tick()
+        }
+        i += 1u32
+    }
+}
+
+priv fn drops(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    marrow.sim_dropped_items_ex(s).len()
+}
+
+priv fn restart(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+        reset_state()
+        on_world_load()
+    }
+}
+
+/// A sign with a diamond in front and an emerald at the back.
+priv fn filled() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = world()
+    hold(s, 0u16, "minecraft:diamond", 0u32, 3u32)
+    assert tap(s)
+    stand(s, 2.5f64)
+    hold(s, 0u16, "minecraft:emerald", 0u32, 1u32)
+    assert tap(s)
+    assert count(s, 0u16) == 0i64
+    s
+}
+
+test "a click hangs one item on the side the player faces and the next click drops it once" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 3u32)
+    assert tap(s)
+    assert count(s, 0u16) == 2i64
+    assert drops(s) == 0u64
+    assert tap(s)
+    assert count(s, 0u16) == 2i64
+    assert drops(s) == 1u64
+    assert marrow.sim_dropped_items_ex(s)[0u64].stack.key.bits == h("minecraft:diamond")
+    ticks(s, 50u32)
+    assert drops(s) == 1u64
+}
+
+test "both sides hold their own item and a sign that becomes another block drops each exactly once" {
+    for state in [AIR, STONE, BIRCH] {
+        let s = filled()
+        defer marrow.sim_close(move s)
+        ticks(s, 3u32)
+        assert drops(s) == 0u64
+        // A command, an explosion, a piston and fire all end here: the block changes.
+        set_block(s, state)
+        ticks(s, 1u32)
+        assert drops(s) == 2u64
+        ticks(s, 50u32)
+        restart(s)
+        ticks(s, 50u32)
+        assert drops(s) == 2u64
+    }
+}
+
+test "the same sign in another state keeps its items" {
+    let s = filled()
+    defer marrow.sim_close(move s)
+    set_block(s, OAK_WET)
+    ticks(s, 50u32)
+    assert drops(s) == 0u64
+}
+
+test "a sign placed again in the same tick never shows or returns the old item" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    assert tap(s)
+    set_block(s, AIR)
+    set_block(s, OAK)
+    hold(s, 0u16, "minecraft:stick", 0u32, 1u32)
+    // The old diamond drops and the stick goes on the empty new sign.
+    assert tap(s)
+    assert drops(s) == 1u64
+    assert marrow.sim_dropped_items_ex(s)[0u64].stack.key.bits == h("minecraft:diamond")
+    assert count(s, 0u16) == 0i64
+    assert tap(s)
+    assert drops(s) == 2u64
+    assert marrow.sim_dropped_items_ex(s)[1u64].stack.key.bits == h("minecraft:stick")
+}
+
+test "a world save right after the sign broke still drops the items once" {
+    let s = filled()
+    defer marrow.sim_close(move s)
+    set_block(s, AIR)
+    restart(s)
+    ticks(s, 50u32)
+    assert drops(s) == 2u64
+}
+
+test "a sign that changed while nobody followed it drops its items when its chunk is loaded" {
+    let s = filled()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+    }
+    set_block(s, STONE)
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, false)
+    // A fresh state that has not seen the change: forget the change list by reading past it.
+    provide { marrow.SimHost(s) } {
+        reset_state()
+        on_world_load()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.block_changes.len = 0u64
+    })
+    ticks(s, 200u32)
+    assert drops(s) == 0u64
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    ticks(s, 200u32)
+    assert drops(s) == 2u64
+}
+
+test "when more blocks change than the list holds, the sign is still noticed at once" {
+    let s = filled()
+    defer marrow.sim_close(move s)
+    set_block(s, STONE)
+    provide { marrow.SimHost(s) } {
+        for i in 0i32..5000i32 {
+            marrow.WorldWrite.set_block(0i32, 100i32 + i, 10i32, 0i32, STONE)
+        }
+    }
+    ticks(s, 4u32)
+    assert drops(s) == 2u64
+}
+
+test "a drop the game refuses waits, over a restart too, and happens once" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    assert tap(s)
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_DROP_ITEM))
+    assert tap(s)
+    ticks(s, 5u32)
+    restart(s)
+    ticks(s, 5u32)
+    assert drops(s) == 0u64
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.none())
+    ticks(s, 5u32)
+    assert drops(s) == 1u64
+}
+
+test "the items and their components survive a restart" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let meta: u32 = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{mark:7}")
+    }
+    hold(s, 0u16, "minecraft:diamond_sword", meta, 1u32)
+    assert tap(s)
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+        reset_state()
+    }
+    marrow.sim_clear_interned_components(s)
+    provide { marrow.SimHost(s) } {
+        on_world_load()
+    }
+    assert tap(s)
+    let got: marrow.StackHandle = marrow.sim_dropped_items_ex(s)[0u64].stack
+    assert got.aux_val != 0u64
+    assert marrow.sim_has_interned_component(s, got.aux_val.to_u32())
+}
+
+test "a save that cannot be read is not written over and the sign takes nothing" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let bad: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.save_blob(save_key(), bad)
+        reset_state()
+        on_world_load()
+    }
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    assert !tap(s)
+    assert count(s, 0u16) == 1i64
+    restart(s)
+    let out: [u8; 16] = [0u8; 16]
+    let n: i64 = provide { marrow.SimHost(s) } {
+        marrow.Save.load_blob(save_key(), mut out)
+    }
+    assert n == 4i64
+}
+
+test "a creative player keeps the held item, gets none back, and breaking the sign still drops it" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    vitals(s, 1u8)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    assert tap(s)
+    assert count(s, 0u16) == 1i64
+    assert tap(s)
+    assert drops(s) == 0u64
+    assert tap(s)
+    set_block(s, AIR)
+    ticks(s, 1u32)
+    assert drops(s) == 1u64
+}
+
+test "waxed signs, written sides, adventure, spectators and protected places are left to the game" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    marrow.sim_set_sign_waxed(s, 0i32, X, Y, Z, true)
+    assert !tap(s)
+    marrow.sim_set_sign_waxed(s, 0i32, X, Y, Z, false)
+    vitals(s, 2u8)
+    assert !tap(s)
+    vitals(s, 3u8)
+    assert !tap(s)
+    vitals(s, 0u8)
+    marrow.sim_set_player_may_interact(s, ME, 0i32, X, Y, Z, false)
+    assert !tap(s)
+    marrow.sim_set_player_may_interact(s, ME, 0i32, X, Y, Z, true)
+    marrow.sim_set_sign_text(s, 0i32, X, Y, Z, true, 2u32, "shop")
+    assert !tap(s)
+    assert count(s, 0u16) == 1i64
+    // The back has no text.
+    stand(s, 2.5f64)
+    assert tap(s)
+    assert count(s, 0u16) == 0i64
+}
+
+test "a waxed sign keeps its item" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+    assert tap(s)
+    marrow.sim_set_sign_waxed(s, 0i32, X, Y, Z, true)
+    assert !tap(s)
+    assert drops(s) == 0u64
+}
+
+test "a sign whose block cannot be read as a sign yet takes nothing" {
+    // The game knows the new sign before the mod's copy of the blocks does.
+    for state in [AIR, STONE] {
+        let s = world()
+        defer marrow.sim_close(move s)
+        set_block(s, state)
+        hold(s, 0u16, "minecraft:diamond", 0u32, 1u32)
+        assert !tap(s)
+        assert count(s, 0u16) == 1i64
+        ticks(s, 50u32)
+        assert drops(s) == 0u64
+    }
+}
+
+test "honeycomb waxes and an empty hand writes, on a sign without items" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    assert !tap(s)
+    hold(s, 0u16, "minecraft:honeycomb", 0u32, 1u32)
+    assert !tap(s)
+    assert count(s, 0u16) == 1i64
+}
+
+test "sneaking leaves items with a use of their own to the game and hangs the others" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_item_to_block(s, h("minecraft:torch"), STONE)
+    marrow.sim_set_item_components_snbt(s, h("minecraft:pig_spawn_egg"), 0u32, true, "{\"minecraft:entity_data\":{id:\"minecraft:pig\"}}")
+    for name in ["minecraft:torch", "minecraft:flint_and_steel", "minecraft:pig_spawn_egg", "minecraft:item_frame"] {
+        hold(s, 0u16, name, 0u32, 1u32)
+        assert !click_ex(s, 0u8, SNEAK, 1u8)
+        assert count(s, 0u16) == 1i64
+    }
+    hold(s, 0u16, "minecraft:honeycomb", 0u32, 1u32)
+    assert click_ex(s, 0u8, SNEAK, 1u8)
+    assert count(s, 0u16) == 0i64
+    // Sneaking with an empty main hand: the game does not use the sign, the off hand item acts.
+    hold(s, 40u16, "minecraft:stick", 0u32, 1u32)
+    assert !click_ex(s, 0u8, SNEAK, 1u8)
+    assert click_ex(s, 1u8, SNEAK, 1u8)
+    assert drops(s) == 1u64
+    assert count(s, 40u16) == 1i64
+}
+
+test "a hanging sign clicked from below with a hanging sign makes a chain" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    set_block(s, HANGING)
+    marrow.sim_set_item_to_block(s, h("minecraft:oak_hanging_sign"), HANGING)
+    hold(s, 0u16, "minecraft:oak_hanging_sign", 0u32, 1u32)
+    assert !click_ex(s, 0u8, 0u32, 0u8)
+    assert click_ex(s, 0u8, 0u32, 3u8)
+}
+
+test "a player who joins learns of every sign and the client keeps and forgets them" {
+    let s = filled()
+    defer marrow.sim_close(move s)
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = ME
+    marrow.sim_set_event_context(s, ev)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.sent.clear()
+    })
+    provide { marrow.SimHost(s) } {
+        on_player_join()
+    }
+    ticks(s, 2u32)
+    let sent: Vec<Vec<u8>> = std.sync.Shared.with_mutex<marrow.SimState, Vec<Vec<u8>>>(s, |mut st: marrow.SimState| -> Vec<Vec<u8>> {
+        let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        for i in 0u64..st.sent.len() {
+            out.push(st.sent[i].payload.clone())
+        }
+        out
+    })
+    assert sent.len() == 2u64
+    let c: Client = Client { signs: Vec.new<Shown>() }
+    provide { marrow.SimHost(s) } {
+        for i in 0u64..sent.len() {
+            receive(mut c, sent[i].view_of())
+        }
+    }
+    assert c.signs.len() == 1u64
+    assert c.signs[0u64].faces[0u64].item == h("minecraft:diamond")
+    assert c.signs[0u64].faces[1u64].item == h("minecraft:emerald")
+    let gone: Vec<u8> = provide { marrow.SimHost(s) } {
+        let empty: std.Box<Server> = server_new()
+        packet(std.Box.view_of<Server>(empty)[0u64], pos())
+    }
+    provide { marrow.SimHost(s) } {
+        receive(mut c, gone.view_of())
+    }
+    assert c.signs.len() == 0u64
+}
+
+test "the item stands on the front of a standing, a wall and a hanging sign" {
+    let flat: Face = Face { item: 1u64, meta: 0u32, deep: false }
+    let a: marrow.WorldItemInstance = instance("minecraft:oak_sign[rotation=0,waterlogged=false]", pos(), true, flat)
+    assert a.pos[2u64] > 4.54f64 && a.pos[2u64] < 4.55f64
+    assert a.pos[1u64] > 64.83f64 && a.pos[1u64] < 64.84f64
+    let b: marrow.WorldItemInstance = instance("minecraft:oak_sign[rotation=0,waterlogged=false]", pos(), false, flat)
+    assert b.pos[2u64] > 4.45f64 && b.pos[2u64] < 4.46f64
+    // A wall sign facing east hangs on the block to its west.
+    let w: marrow.WorldItemInstance = instance("minecraft:oak_wall_sign[facing=east,waterlogged=false]", pos(), true, flat)
+    assert w.pos[0u64] > 4.10f64 && w.pos[0u64] < 4.11f64
+    assert w.pos[1u64] > 64.52f64 && w.pos[1u64] < 64.53f64
+    let g: marrow.WorldItemInstance = instance("minecraft:oak_wall_hanging_sign[facing=south,waterlogged=false]", pos(), true, flat)
+    assert g.pos[1u64] > 64.30f64 && g.pos[1u64] < 64.31f64
+    assert g.scale[0u64] == 0.45f32
+}
+
+test "a player behind a wall sign faces its front only from the room side" {
+    let name: str = "minecraft:oak_wall_sign[facing=south,waterlogged=false]"
+    assert faces_front(name, 0i32, 0i32, 0.5f64, 0.3f64)
+    assert !faces_front(name, 0i32, 0i32, 0.5f64, -0.5f64)
+    assert faces_front("minecraft:oak_sign[rotation=8,waterlogged=false]", 0i32, 0i32, 0.5f64, -3.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gather_all(signs: [Shown], mut batch: [marrow.WorldItemInstance; 64]) -> u64 {
+    let total: u64 = 0u64
+    let from: u64 = 0u64
+    while from < signs.len() {
+        let (next, used) = gather(signs, from, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, mut batch)
+        from = next
+        total += used
+    }
+    total
+}
+
+test "a hundred signs in view are gathered for drawing without an allocation" {
+    let signs: Vec<Shown> = Vec.new<Shown>()
+    let face: Face = Face { item: 1u64, meta: 0u32, deep: false }
+    for i in 0i32..100i32 {
+        signs.push(Shown {
+            pos: Pos { dim: 0i32, x: i % 10i32, y: 64i32, z: i / 10i32 }
+            faces: [face, face]
+            state: OAK
+            present: true
+            ready: [blank(); 2]
+        })
+    }
+    let batch: [marrow.WorldItemInstance; 64] = [blank(); 64]
+    assert gather_all(signs.view_of(), mut batch) == 200u64
+}
+
+test "nothing is read or saved while no sign holds an item" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    ticks(s, 100u32)
+    let out: [u8; 1] = [0u8]
+    let n: i64 = provide { marrow.SimHost(s) } {
+        marrow.Save.load_blob(save_key(), mut out[0u64..0u64])
+    }
+    assert n == -1i64
+}

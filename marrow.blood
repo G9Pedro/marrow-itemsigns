@@ -1,0 +1,20 @@
+// Unofficial Marrow port of Item Signs (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "itemsigns"
+    name: "Item Signs (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Put items on empty signs, like a flat item frame. Unofficial Marrow port of Item Signs."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Roundaround (upstream)"]
+    icon: "assets/itemsigns/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-itemsigns"
+    homepage: "https://github.com/G9Pedro/marrow-itemsigns"
+    issues: "https://github.com/G9Pedro/marrow-itemsigns/issues"
+    caps: [.WorldRead, .WorldWrite, .Save, .Net, .Hud, .Render]
+    hooks: [.BlockInteract, .ServerTick, .WorldLoad, .WorldSave, .PlayerJoin, .NetS2c, .FrameBegin, .Shutdown]
+    deps: []
+}

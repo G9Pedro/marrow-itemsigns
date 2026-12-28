@@ -1,0 +1,486 @@
+namespace itemsigns
+
+// Server side: the clicks on signs, and noticing every way a sign can go away.
+
+/// Event flag of a sneaking player.
+pub const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+const OFFHAND: u16 = 40u16
+const ADVENTURE: u8 = 2u8
+const SPECTATOR: u8 = 3u8
+/// Ticks between two looks at the recorded signs.
+pub const SWEEP_EVERY: u32 = 20u32
+const SWEEP_SIGNS: u64 = 64u64
+const JOIN_PER_TICK: u32 = 32u32
+
+priv fn claim_server() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>() { server_new() }
+}
+
+/// Drops the server state, for tests and for loading a world.
+pub fn reset_state() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+}
+
+priv fn state_name(state: u32, mut out: [u8; 160]) -> str needs { marrow.WorldRead } {
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut out)
+    if n <= 0i64 || n > 160i64 {
+        return ""
+    }
+    std.text.from_utf8_slice(out[0u64..n.to_u64()]) catch { std.Malformed { .. } => "" }
+}
+
+/// Id hash of the block of a state, `0` when the state has no name.
+pub fn block_of(state: u32) -> u64 needs { marrow.WorldRead } {
+    let buf: [u8; 160] = [0u8; 160]
+    let name: str = state_name(state, mut buf)
+    if name.is_empty() {
+        return 0u64
+    }
+    let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+    std.hash.xxh64(name[0u64..end], 0u64)
+}
+
+/// The state at a place, `BLOCK_UNLOADED` where the mod's copy of the blocks has nothing yet. There
+/// `get_block` would answer air, as for a sign that is gone.
+priv fn state_at(dim: i32, x: i32, y: i32, z: i32) -> u32 needs { marrow.WorldRead } {
+    let one: [u32; 1] = [marrow.BLOCK_UNLOADED]
+    if marrow.WorldRead.get_blocks(dim, x, y, z, 1u32, 1u32, 1u32, mut one) != 1u32 {
+        return marrow.BLOCK_UNLOADED
+    }
+    one[0u64]
+}
+
+/// Looks at every block change since the last call. A sign that became another block lets go of
+/// its items, however it happened: hand, explosion, piston, fire, command or another mod.
+pub fn follow_changes(mut s: Server) needs { marrow.WorldRead, marrow.Net } {
+    let out: [marrow.BlockChange; 64] = [marrow.BlockChange { seq: 0u64, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, state: 0u32 }; 64]
+    let rounds: u32 = 0u32
+    while rounds < 128u32 {
+        let n: u32 = marrow.WorldRead.block_changes(s.seq, mut out)
+        if n == 0u32 {
+            return
+        }
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let c: marrow.BlockChange = out[i]
+            // A jump means the list had no room for some changes, so every sign is looked at twice.
+            if s.seq != 0u64 && c.seq != s.seq + 1u64 {
+                s.rush = 2u64 * s.signs.len() + SWEEP_SIGNS
+            }
+            s.seq = c.seq
+            let pos: Pos = Pos { dim: c.dim, x: c.x, y: c.y, z: c.z }
+            if find(s, pos) is .Some(k) && block_of(c.state) != s.signs[k].block {
+                release(mut s, k)
+            }
+            i += 1u64
+        }
+        rounds += 1u32
+    }
+}
+
+/// Looks at some recorded signs. This catches what the change list cannot tell: changes it had no
+/// room for, and worlds changed while the mod was not there.
+pub fn sweep(mut s: Server) needs { marrow.WorldRead, marrow.Net } {
+    let turns: u64 = if s.signs.len() < SWEEP_SIGNS { s.signs.len() } else { SWEEP_SIGNS }
+    let t: u64 = 0u64
+    while t < turns && s.signs.len() > 0u64 {
+        t += 1u64
+        if s.cursor >= s.signs.len() {
+            s.cursor = 0u64
+        }
+        let i: u64 = s.cursor
+        let pos: Pos = s.signs[i].pos
+        let gone: bool = if !marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32) {
+            false
+        } else {
+            let state: u32 = state_at(pos.dim, pos.x, pos.y, pos.z)
+            state != marrow.BLOCK_UNLOADED && block_of(state) != s.signs[i].block
+        }
+        if !gone {
+            s.signs[i].strikes = 0u8
+        } else if s.signs[i].strikes == 0u8 {
+            s.signs[i].strikes = 1u8
+        } else {
+            release(mut s, i)
+            continue
+        }
+        s.cursor += 1u64
+    }
+}
+
+priv fn prop_u32(name: str, key: str) -> u32 {
+    let from: u64 = (name.find(key) catch { NotFound { .. } => return 0u32 }) + key.len()
+    let v: u32 = 0u32
+    let i: u64 = from
+    while i < name.len() && name.byte(i) >= '0' && name.byte(i) <= '9' {
+        v = v * 10u32 + (name.byte(i) - '0').to_u32()
+        i += 1u64
+    }
+    v
+}
+
+/// Where the front of a sign looks, in degrees, from its state name: `0` south, `90` west.
+pub fn sign_yaw(name: str) -> f64 {
+    if name.contains("facing=west") {
+        90.0f64
+    } else if name.contains("facing=north") {
+        180.0f64
+    } else if name.contains("facing=east") {
+        270.0f64
+    } else if name.contains("facing=south") {
+        0.0f64
+    } else {
+        prop_u32(name, "rotation=").to_f64() * 22.5f64
+    }
+}
+
+/// Whether the block of a state name is a sign fixed to a wall, not one that hangs from it.
+pub fn is_wall_sign(name: str) -> bool {
+    let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+    name[0u64..end].ends_with("_wall_sign")
+}
+
+/// Whether a player at `(px, pz)` faces the front of the sign, as `getSlotPlayerIsFacing` does.
+pub fn faces_front(name: str, x: i32, z: i32, px: f64, pz: f64) -> bool {
+    let yaw: f64 = sign_yaw(name)
+    let rad: f64 = yaw * 0.017453292519943295f64
+    let nx: f64 = 0.0f64 - std.f64.sin(rad)
+    let nz: f64 = std.f64.cos(rad)
+    // A wall sign sits against its wall, 7/16 behind the middle of its block.
+    let back: f64 = if is_wall_sign(name) { 0.4375f64 } else { 0.0f64 }
+    let dx: f64 = px - (x.to_f64() + 0.5f64 - nx * back)
+    let dz: f64 = pz - (z.to_f64() + 0.5f64 - nz * back)
+    dx * nx + dz * nz >= 0.0f64
+}
+
+priv fn has_text(dim: i32, x: i32, y: i32, z: i32, front: bool) -> bool needs { marrow.WorldRead } {
+    let none: [u8; 1] = [0u8]
+    let line: u32 = 0u32
+    while line < 4u32 {
+        if marrow.WorldRead.sign_text(dim, x, y, z, front, line, mut none[0u64..0u64]) is .Some(n) && n > 0u32 {
+            return true
+        }
+        line += 1u32
+    }
+    false
+}
+
+priv fn is_item(item: u64, name: str) -> bool {
+    item == std.hash.xxh64(name, 0u64)
+}
+
+/// Whether the held item does something of its own when used on a sign while sneaking. Then the
+/// game keeps the click, as upstream only acts when the item did nothing.
+pub fn has_own_use(item: u64, meta: u32) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.item_to_block(item).is_some() {
+        return true
+    }
+    for name in [
+        "minecraft:armor_stand", "minecraft:brush", "minecraft:debug_stick", "minecraft:end_crystal",
+        "minecraft:fire_charge", "minecraft:firework_rocket", "minecraft:flint_and_steel", "minecraft:item_frame",
+        "minecraft:glow_item_frame", "minecraft:painting", "minecraft:powder_snow_bucket", "minecraft:minecart",
+        "minecraft:chest_minecart", "minecraft:furnace_minecart", "minecraft:tnt_minecart",
+        "minecraft:hopper_minecart", "minecraft:command_block_minecart",
+    ] {
+        if is_item(item, name) {
+            return true
+        }
+    }
+    // Spawn eggs are the items that carry entity data from the start.
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.WorldRead.item_components_snbt(item, meta, true, mut out)
+    if n <= 0i64 || n > 2048i64 {
+        return false
+    }
+    let text: str = std.text.from_utf8_slice(out[0u64..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    text.contains("minecraft:entity_data")
+}
+
+/// The component bytes of a held stack, `.None` when they could not be given back whole.
+pub fn component_bytes(meta: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    let out: Vec<u8> = Vec.new<u8>()
+    if meta == 0u32 {
+        return .Some(move out)
+    }
+    let none: [u8; 1] = [0u8]
+    let n: i64 = marrow.WorldRead.component_export(meta, mut none[0u64..0u64])
+    if n <= 0i64 || n.to_u64() > COMP_MAX {
+        return .None
+    }
+    // The export leaves out the seed of a loot table, so such a container would come back changed.
+    let table: [u8; 1] = [0u8]
+    if marrow.WorldRead.item_container_loot_table(meta, mut table) > 0u32 {
+        return .None
+    }
+    while out.len() < n.to_u64() {
+        out.push(0u8)
+    }
+    if marrow.WorldRead.component_export(meta, mut out.view_of_mut()) != n {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn sound(pos: Pos, name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    let flags: u16 = marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_NEUTRAL, false) ?? 0u16
+    marrow.WorldWrite.play_sound(std.hash.xxh64(name, 0u64), 0u64, pos.dim, at, 1.0f32, 1.0f32, flags)
+}
+
+priv fn hanging_item(item: u64) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.item_to_block(item) is .Some(state) {
+        let buf: [u8; 160] = [0u8; 160]
+        let name: str = state_name(state, mut buf)
+        let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+        return name[0u64..end].ends_with("_hanging_sign")
+    }
+    false
+}
+
+/// Takes the item off the side the player faces. A creative player gets nothing, as upstream and
+/// as with an item frame.
+priv fn remove_item(mut s: Server, i: u64, front: bool, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let pos: Pos = s.signs[i].pos
+    let held: Held = if front {
+        std.mem.replace(mut s.signs[i].front, nothing())
+    } else {
+        std.mem.replace(mut s.signs[i].back, nothing())
+    }
+    if !creative {
+        s.loose.push(Loose { pos: pos, held: move held })
+    }
+    if s.signs[i].front.item == 0u64 && s.signs[i].back.item == 0u64 {
+        let _ = take_sign(mut s, i)
+    }
+    s.dirty = true
+    flush_loose(mut s)
+    sound(pos, "minecraft:entity.item_frame.remove_item")
+    tell_all(s, pos)
+}
+
+/// Hangs one of the held items on the side the player faces. False leaves the click to the game.
+priv fn place_item(
+    mut s: Server,
+    pos: Pos,
+    block: u64,
+    front: bool,
+    player: u32,
+    slot: u16,
+    held: marrow.StackHandle,
+    creative: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let meta: u32 = (held.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let .Some(comp) = component_bytes(meta) else { return false }
+    if save_size(s) + comp.len() + 64u64 > SAVE_LIMIT {
+        return false
+    }
+    if !creative {
+        let taken: marrow.TransferResult = marrow.WorldWrite.player_inventory_transfer(player, slot, held.key.bits, meta, -1i64, 0u16, false)
+        if taken.moved != -1i64 {
+            return false
+        }
+    }
+    let i: u64 = ensure(mut s, pos, block)
+    let next: Held = Held { item: held.key.bits, comp: move comp }
+    if front {
+        s.signs[i].front = move next
+    } else {
+        s.signs[i].back = move next
+    }
+    s.dirty = true
+    sound(pos, "minecraft:entity.item_frame.add_item")
+    tell_all(s, pos)
+    true
+}
+
+/// A right click on a sign, with upstream's rules for who gets the click.
+priv fn click(mut s: Server, ev: marrow.EventContext, waxed: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let pid: u32 = ev.player_id
+    let mode: u8 = if marrow.WorldRead.player_vitals(pid) is .Some(v) { v.game_mode } else { 0u8 }
+    if mode == SPECTATOR || !marrow.WorldRead.player_may_interact(pid, ev.dim, ev.x, ev.y, ev.z) {
+        return
+    }
+    let state: u32 = state_at(ev.dim, ev.x, ev.y, ev.z)
+    let buf: [u8; 160] = [0u8; 160]
+    let name: str = state_name(state, mut buf)
+    let block: u64 = block_of(state)
+    // The host says this is a sign. Where the mod's copy of the blocks does not show one yet, nothing
+    // is taken: the items would be kept for another block and drop again.
+    let end: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+    if block == 0u64 || !name[0u64..end].contains("sign") {
+        return
+    }
+    let at: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let front: bool = faces_front(name, ev.x, ev.z, at.x, at.z)
+    // A side with text is left to the game.
+    if has_text(ev.dim, ev.x, ev.y, ev.z, front) {
+        return
+    }
+    let selected: u16 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16()
+    let slot: u16 = if ev.hand == 0u8 { selected } else { OFFHAND }
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+    let empty: bool = marrow.stack_handle_is_empty(held)
+    let meta: u32 = (held.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let pos: Pos = Pos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    // Sneaking with something in a hand, the game uses the item and not the sign.
+    let by_item: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+        && !(marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, selected))
+            && marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, OFFHAND)))
+    if by_item {
+        if empty || has_own_use(held.key.bits, meta) {
+            return
+        }
+    } else {
+        // A hanging sign under a hanging sign makes a chain.
+        if !empty && ev.face == 0u8 && name.contains("_hanging_sign[") && name.contains("rotation=") && hanging_item(held.key.bits) {
+            return
+        }
+        // Honeycomb waxes even an empty side.
+        if !empty && mode != ADVENTURE && !waxed && is_item(held.key.bits, "minecraft:honeycomb") {
+            return
+        }
+    }
+    if waxed || mode == ADVENTURE {
+        return
+    }
+    let creative: bool = mode == 1u8
+    let used: bool = if find(s, pos) is .Some(i) {
+        if s.signs[i].block != block {
+            // Another sign stands here now: the old items drop and this click is used up.
+            release(mut s, i)
+            flush_loose(mut s)
+            true
+        } else {
+            let item: u64 = if front { s.signs[i].front.item } else { s.signs[i].back.item }
+            if item != 0u64 {
+                remove_item(mut s, i, front, creative)
+                true
+            } else {
+                !empty && place_item(mut s, pos, block, front, pid, slot, held, creative)
+            }
+        }
+    } else {
+        !empty && place_item(mut s, pos, block, front, pid, slot, held, creative)
+    }
+    if used {
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Right click on a block: only signs matter.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(waxed) = marrow.WorldRead.sign_is_waxed(ev.dim, ev.x, ev.y, ev.z) else { return }
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    if !v[0u64].loaded {
+        return
+    }
+    // First, so that a sign that was replaced this tick never shows or returns the old items.
+    follow_changes(mut v[0u64])
+    flush_loose(mut v[0u64])
+    click(mut v[0u64], ev, waxed)
+    save(mut v[0u64])
+}
+
+priv fn tell_joiners(mut s: Server) needs { marrow.Net } {
+    let i: u64 = 0u64
+    while i < s.joiners.len() {
+        let n: u32 = 0u32
+        while n < JOIN_PER_TICK && s.joiners[i].left.len() > 0u64 {
+            let pos: Pos = s.joiners[i].left.pop() catch { std.NotFound { .. } => break }
+            let bytes: Vec<u8> = packet(s, pos)
+            let _ = marrow.Net.send_player(s.joiners[i].player, channel(), bytes.view_of())
+            n += 1u32
+        }
+        i += 1u64
+    }
+    let done: bool = true
+    for k in 0u64..s.joiners.len() {
+        done = done && s.joiners[k].left.len() == 0u64
+    }
+    if done {
+        s.joiners.clear()
+    }
+}
+
+/// One server tick. With no item on any sign and nothing waiting, it does nothing.
+pub fn tick(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    load(mut s)
+    if s.signs.len() == 0u64 && s.loose.len() == 0u64 && s.joiners.len() == 0u64 && !s.dirty {
+        return
+    }
+    if s.signs.len() > 0u64 {
+        follow_changes(mut s)
+        s.ticks += 1u32
+        if s.ticks >= SWEEP_EVERY || s.rush > 0u64 {
+            s.rush -= if s.rush < SWEEP_SIGNS { s.rush } else { SWEEP_SIGNS }
+            s.ticks = 0u32
+            sweep(mut s)
+        }
+    }
+    flush_loose(mut s)
+    tell_joiners(mut s)
+    save(mut s)
+}
+
+/// Follows the world and drops what has to be dropped.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    tick(mut v[0u64])
+}
+
+/// Reads the items of the world.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    reset_state()
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+}
+
+/// Saves, after looking at the changes of this last tick.
+pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].loaded {
+        if v[0u64].signs.len() > 0u64 {
+            follow_changes(mut v[0u64])
+        }
+        flush_loose(mut v[0u64])
+        save(mut v[0u64])
+    }
+}
+
+/// Forgets the server state when the game closes.
+pub fn on_shutdown() needs { marrow.Core } {
+    reset_state()
+    reset_client()
+}
+
+/// Queues every sign for a player who joins.
+pub fn on_player_join() needs { marrow.Core, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    // A lone zero tells the client to forget the signs of the last world.
+    let reset: [u8; 1] = [0u8]
+    let _ = marrow.Net.send_player(ev.player_id, channel(), reset)
+    let left: Vec<Pos> = Vec.new<Pos>()
+    for i in 0u64..v[0u64].signs.len() {
+        left.push(v[0u64].signs[i].pos)
+    }
+    if left.len() > 0u64 {
+        v[0u64].joiners.push(Joiner { player: ev.player_id, left: move left })
+    }
+}

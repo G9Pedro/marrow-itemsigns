@@ -1,0 +1,359 @@
+namespace itemsigns
+
+// The items on signs: the records, their save and the message that shows them to clients.
+
+const MAGIC: u32 = 0x3153_5449u32
+/// Largest component data one stack can be given back with (`component_intern`).
+pub const COMP_MAX: u64 = 65256u64
+/// Largest component data sent to clients; a larger stack is drawn as the plain item.
+pub const SHOWN_MAX: u64 = 8192u64
+/// No item is added when the save would grow past this, so it can always be read back.
+pub const SAVE_LIMIT: u64 = 12582912u64
+const PINNED_BASE: u32 = 0x8000_0000u32
+
+/// Key of the save.
+pub fn save_key() -> u64 {
+    std.hash.xxh64("itemsigns:signs", 0u64)
+}
+
+/// Network channel of the sign messages.
+pub fn channel() -> u64 {
+    std.hash.xxh64("itemsigns:sign", 0u64)
+}
+
+/// A block position in a dimension.
+@derive(Copy, Eq, Hash)
+pub struct Pos {
+    /// Dimension id.
+    pub dim: i32
+    /// Block x.
+    pub x: i32
+    /// Block y.
+    pub y: i32
+    /// Block z.
+    pub z: i32
+}
+
+/// One item with its component data. `item == 0` is nothing.
+pub struct Held {
+    /// Id hash of the item.
+    pub item: u64
+    /// Canonical component bytes, empty for a plain item.
+    pub comp: Vec<u8>
+}
+
+/// What hangs on one sign.
+pub struct Sign {
+    /// Where the sign is.
+    pub pos: Pos
+    /// Id hash of the sign block, so that another block at the place is noticed.
+    pub block: u64
+    /// Item on the front.
+    pub front: Held
+    /// Item on the back.
+    pub back: Held
+    /// Sweeps in a row that did not find the sign.
+    pub strikes: u8
+}
+
+/// An item that left its sign and still has to be dropped.
+pub struct Loose {
+    /// Where to drop it.
+    pub pos: Pos
+    /// The item.
+    pub held: Held
+}
+
+/// A joining player who still has to hear about some signs.
+pub struct Joiner {
+    /// Player.
+    pub player: u32
+    /// Signs not sent yet.
+    pub left: Vec<Pos>
+}
+
+/// State of the server side.
+pub struct Server {
+    /// Signs with items.
+    pub signs: Vec<Sign>
+    /// Index into `signs`.
+    pub at: std.Map<Pos, u64>
+    /// Items waiting to be dropped.
+    pub loose: Vec<Loose>
+    /// Players being told about the signs.
+    pub joiners: Vec<Joiner>
+    /// The save was read.
+    pub loaded: bool
+    /// Something changed that must be saved.
+    pub dirty: bool
+    /// Last block change looked at.
+    pub seq: u64
+    /// Next sign the sweep looks at.
+    pub cursor: u64
+    /// Ticks since the last sweep.
+    pub ticks: u32
+    /// Signs still to look at right away, because changes were missed.
+    pub rush: u64
+}
+
+/// Empty server state.
+pub fn server_new() -> std.Box<Server> {
+    std.Box.new(Server {
+        signs: Vec.new<Sign>()
+        at: std.Map.new<Pos, u64>()
+        loose: Vec.new<Loose>()
+        joiners: Vec.new<Joiner>()
+        loaded: false
+        dirty: false
+        seq: 0u64
+        cursor: 0u64
+        ticks: 0u32
+        rush: 0u64
+    })
+}
+
+/// No item.
+pub fn nothing() -> Held {
+    Held { item: 0u64, comp: Vec.new<u8>() }
+}
+
+/// The meta id under which this mod keeps a component blob.
+pub fn pinned_id(comp: [u8]) -> u32 {
+    PINNED_BASE | (std.hash.xxh64(comp, 0u64).to_u32() & 0x3FFF_FFFFu32)
+}
+
+/// Makes `held` known to the game again. `.None` when the game refuses for now.
+pub fn meta_of(held: Held) -> Option<u32> needs { marrow.WorldWrite } {
+    if held.comp.len() == 0u64 {
+        return .Some(0u32)
+    }
+    let id: u32 = pinned_id(held.comp.view_of())
+    if marrow.WorldWrite.component_intern(id, held.comp.view_of()) { .Some(id) } else { .None }
+}
+
+/// Index of the sign at a place.
+pub fn find(s: Server, pos: Pos) -> Option<u64> {
+    s.at.lookup(pos)
+}
+
+/// The record at a place, added empty when it is new.
+pub fn ensure(mut s: Server, pos: Pos, block: u64) -> u64 {
+    if find(s, pos) is .Some(i) {
+        return i
+    }
+    let i: u64 = s.signs.len()
+    s.signs.push(Sign { pos: pos, block: block, front: nothing(), back: nothing(), strikes: 0u8 })
+    s.at.insert(pos, i)
+    i
+}
+
+/// Forgets the record at index `i` and returns it.
+pub fn take_sign(mut s: Server, i: u64) -> Option<Sign> {
+    let _ = s.at.remove(s.signs[i].pos)
+    let last: Sign = s.signs.pop() catch { std.NotFound { .. } => return .None }
+    s.dirty = true
+    if i == s.signs.len() {
+        return .Some(move last)
+    }
+    s.at.insert(last.pos, i)
+    let out: Sign = std.mem.replace(mut s.signs[i], move last)
+    .Some(move out)
+}
+
+/// The sign at index `i` is gone: its items wait to be dropped and clients forget it.
+pub fn release(mut s: Server, i: u64) needs { marrow.WorldRead, marrow.Net } {
+    let pos: Pos = s.signs[i].pos
+    let .Some(sign) = take_sign(mut s, i) else { return }
+    if sign.front.item != 0u64 {
+        s.loose.push(Loose { pos: pos, held: Held { item: sign.front.item, comp: sign.front.comp.clone() } })
+    }
+    if sign.back.item != 0u64 {
+        s.loose.push(Loose { pos: pos, held: Held { item: sign.back.item, comp: sign.back.comp.clone() } })
+    }
+    tell_all(s, pos)
+}
+
+/// Drops what waits, keeping what the game refuses or what lies in an unloaded chunk.
+pub fn flush_loose(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = s.loose.len()
+    while i > 0u64 {
+        i -= 1u64
+        let pos: Pos = s.loose[i].pos
+        if !marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32) {
+            continue
+        }
+        let .Some(meta) = meta_of(s.loose[i].held) else { continue }
+        let at: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.375f64, z: pos.z.to_f64() + 0.5f64 }
+        let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.2f64, z: 0.0f64 }
+        let stack: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(s.loose[i].held.item), amount: 1i64, aux_val: meta.to_u64() }
+        if !marrow.WorldWrite.drop_item_ex(pos.dim, at, vel, stack, 10i32) {
+            continue
+        }
+        s.dirty = true
+        let last: Loose = s.loose.pop() catch { std.NotFound { .. } => return }
+        if i < s.loose.len() {
+            s.loose[i] = move last
+        }
+    }
+}
+
+priv fn push_pos(mut w: prim.ByteWriter, pos: Pos) {
+    w.push_i32_le(pos.dim)
+    w.push_i32_le(pos.x)
+    w.push_i32_le(pos.y)
+    w.push_i32_le(pos.z)
+}
+
+priv fn read_pos(mut b: prim.ByteReader) -> Option<Pos> {
+    .Some(Pos { dim: b.read_i32_le()?, x: b.read_i32_le()?, y: b.read_i32_le()?, z: b.read_i32_le()? })
+}
+
+priv fn push_held(mut w: prim.ByteWriter, held: Held, limit: u64) {
+    let len: u64 = if held.comp.len() <= limit { held.comp.len() } else { 0u64 }
+    w.push_u64_le(held.item)
+    w.push_u32_le(len.to_u32())
+    w.push_bytes(held.comp.view_of()[0u64..len])
+}
+
+/// Reads one item of a save or a message.
+pub fn read_held(mut b: prim.ByteReader) -> Option<Held> {
+    let item: u64 = b.read_u64_le()?
+    let len: u32 = b.read_u32_le()?
+    if len.to_u64() > COMP_MAX {
+        return .None
+    }
+    let bytes: [u8] = b.take(len.to_u64())?
+    let comp: Vec<u8> = Vec.with_capacity<u8>(len.to_u64())
+    for byte in bytes {
+        comp.push(byte)
+    }
+    .Some(Held { item: item, comp: move comp })
+}
+
+/// Bytes the save needs now.
+pub fn save_size(s: Server) -> u64 {
+    let n: u64 = 16u64
+    for i in 0u64..s.signs.len() {
+        n += 48u64 + s.signs[i].front.comp.len() + s.signs[i].back.comp.len()
+    }
+    for i in 0u64..s.loose.len() {
+        n += 32u64 + s.loose[i].held.comp.len()
+    }
+    n
+}
+
+/// Writes the save when something changed.
+pub fn save(mut s: Server) needs { marrow.Save } {
+    if !s.loaded || !s.dirty {
+        return
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(save_size(s))
+    w.push_u32_le(MAGIC)
+    w.push_u32_le(s.signs.len().to_u32())
+    for i in 0u64..s.signs.len() {
+        push_pos(mut w, s.signs[i].pos)
+        w.push_u64_le(s.signs[i].block)
+        push_held(mut w, s.signs[i].front, COMP_MAX)
+        push_held(mut w, s.signs[i].back, COMP_MAX)
+    }
+    w.push_u32_le(s.loose.len().to_u32())
+    for i in 0u64..s.loose.len() {
+        push_pos(mut w, s.loose[i].pos)
+        push_held(mut w, s.loose[i].held, COMP_MAX)
+    }
+    let bytes: Vec<u8> = w.into_vec()
+    if marrow.Save.save_blob(save_key(), bytes.view_of()) {
+        s.dirty = false
+    }
+}
+
+priv fn read_save(mut s: Server, bytes: [u8]) -> Option<bool> {
+    let b: prim.ByteReader = prim.ByteReader.new(bytes)
+    if b.read_u32_le()? != MAGIC {
+        return .None
+    }
+    let signs: u32 = b.read_u32_le()?
+    let i: u32 = 0u32
+    while i < signs {
+        let pos: Pos = read_pos(mut b)?
+        let block: u64 = b.read_u64_le()?
+        let front: Held = read_held(mut b)?
+        let back: Held = read_held(mut b)?
+        let k: u64 = ensure(mut s, pos, block)
+        s.signs[k].front = move front
+        s.signs[k].back = move back
+        i += 1u32
+    }
+    let loose: u32 = b.read_u32_le()?
+    let j: u32 = 0u32
+    while j < loose {
+        let pos: Pos = read_pos(mut b)?
+        let held: Held = read_held(mut b)?
+        s.loose.push(Loose { pos: pos, held: move held })
+        j += 1u32
+    }
+    .Some(true)
+}
+
+/// Reads the save once per world. A save that cannot be read is left alone: nothing loads and
+/// nothing is written over it.
+pub fn load(mut s: Server) needs { marrow.Save } {
+    if s.loaded {
+        return
+    }
+    let none: [u8; 1] = [0u8]
+    let n: i64 = marrow.Save.load_blob(save_key(), mut none[0u64..0u64])
+    if n == -1i64 {
+        s.loaded = true
+        return
+    }
+    if n <= 0i64 {
+        return
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+    while bytes.len() < n.to_u64() {
+        bytes.push(0u8)
+    }
+    if marrow.Save.load_blob(save_key(), mut bytes.view_of_mut()) != n {
+        return
+    }
+    if read_save(mut s, bytes.view_of()).is_some() {
+        s.loaded = true
+        return
+    }
+    s.signs.clear()
+    s.at = std.Map.new<Pos, u64>()
+    s.loose.clear()
+}
+
+/// The message for one place: what hangs there now, or nothing.
+pub fn packet(s: Server, pos: Pos) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(64u64)
+    w.push_u8(1u8)
+    push_pos(mut w, pos)
+    if find(s, pos) is .Some(i) {
+        push_held(mut w, s.signs[i].front, SHOWN_MAX)
+        push_held(mut w, s.signs[i].back, SHOWN_MAX)
+    } else {
+        push_held(mut w, nothing(), 0u64)
+        push_held(mut w, nothing(), 0u64)
+    }
+    w.into_vec()
+}
+
+/// Reads the place of a message after its first byte.
+pub fn read_place(mut b: prim.ByteReader) -> Option<Pos> {
+    read_pos(mut b)
+}
+
+/// Tells every player what hangs at a place.
+pub fn tell_all(s: Server, pos: Pos) needs { marrow.WorldRead, marrow.Net } {
+    let bytes: Vec<u8> = packet(s, pos)
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let k: u64 = 0u64
+    while k < n.to_u64() && k < 256u64 {
+        let _ = marrow.Net.send_player(ids[k], channel(), bytes.view_of())
+        k += 1u64
+    }
+}
